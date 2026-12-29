@@ -111,11 +111,17 @@ class Browser:
             await route.continue_()
 
     async def start(self, url):
-        from playwright.async_api import async_playwright
+        from .node_runtime import NodeRuntimeError, ensure_playwright_nodejs
 
         self.allowed_origin = origin(url)
         self.stories = self.target.config["kind"] == "stories" or bool(self.target.revision)
         self.secrets.append(urlsplit(url).fragment)
+        try:
+            await asyncio.to_thread(ensure_playwright_nodejs, allow_path=True)
+        except NodeRuntimeError as exc:
+            raise ShowrunError(exc.code, exc.message, exc.remedy) from None
+        from playwright.async_api import async_playwright
+
         self.pw = await async_playwright().start()
         self.browser = await self.pw.chromium.launch(headless=True)
         self.context = await self.browser.new_context(

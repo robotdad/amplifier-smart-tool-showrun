@@ -5,7 +5,7 @@ description = "Bounded, isolated application demonstrations with continuous foot
 requires-python = ">=3.12"
 dependencies = [
   "amplifier-agent @ git+https://github.com/microsoft/amplifier-agent@44a83adeb49fc1cfb55eb0c1bf38aa125ff0d705",
-  "playwright>=1.58,<2",
+  "playwright>=1.66.1,<2",
   "PyYAML>=6",
   "openai>=1",
   "anthropic>=1.4",

@@ -1,6 +1,7 @@
 """Read-only prerequisite probes shared by doctor, recording and inspection."""
 
 import asyncio
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -88,6 +89,28 @@ async def media_checks(recording=True):
     return checks
 
 
+def _chromium_remedy(node):
+    if node.source == "host_fallback":
+        if sys.platform == "win32":
+            install = (
+                f"with `PLAYWRIGHT_NODEJS_PATH={node.path}` set in the environment to run "
+                "`python -m playwright install chromium`"
+            )
+        else:
+            quoted = shlex.quote(node.path)
+            install = f"to run `PLAYWRIGHT_NODEJS_PATH={quoted} python -m playwright install chromium`"
+        return (
+            f"Use this Showrun installation's Python ({sys.executable}) {install}. "
+            "If Playwright itself is missing or broken, reinstall Showrun in that environment first. "
+            "Then rerun `showrun doctor --mode web`."
+        )
+    return (
+        f"Use this Showrun installation's Python ({sys.executable}) to run "
+        "`python -m playwright install chromium`. If Playwright itself is missing or broken, "
+        "reinstall Showrun in that environment first. Then rerun `showrun doctor --mode web`."
+    )
+
+
 async def backend_checks(mode):
     if mode == "inspect":
         return []
@@ -110,14 +133,30 @@ async def backend_checks(mode):
             ), path=str(path))]
         return [{"name": "companion", "status": "ready", "path": str(path),
                  "verification": "File presence only; companion was not launched."}]
-    remedy = (
-        f"Use this Showrun installation's Python ({sys.executable}) to run "
-        "`python -m playwright install chromium`. If Playwright itself is missing or broken, "
-        "reinstall Showrun in that environment first. Then rerun `showrun doctor --mode web`."
-    )
+
+    from .node_runtime import NodeRuntimeError, ensure_playwright_nodejs
+
+    try:
+        node = await asyncio.to_thread(ensure_playwright_nodejs, allow_path=True)
+    except NodeRuntimeError as exc:
+        check_name = "playwright" if exc.code == "playwright_incomplete" else "playwright_node"
+        details = {"path": exc.path} if exc.path is not None else {}
+        return [_failed(check_name, ShowrunError(exc.code, exc.message, exc.remedy), **details)]
+
+    remedy = _chromium_remedy(node)
+    node_info = {"node_source": node.source, "node_version": node.version, "node_path": node.path}
     try:
         from playwright.async_api import async_playwright
-
+    except ImportError:
+        return [_failed("playwright", ShowrunError(
+            "playwright_incomplete",
+            "Playwright is not installed in this Python environment.",
+            (
+                f"Reinstall Showrun (`playwright>=1.66.1`) in this Python environment ({sys.executable}), "
+                "then run `python -m playwright install chromium` and rerun `showrun doctor --mode web`."
+            ),
+        ), **node_info)]
+    try:
         async def chromium_path():
             async with async_playwright() as pw:
                 return pw.chromium.executable_path
@@ -126,13 +165,13 @@ async def backend_checks(mode):
         if not Path(path).is_file():
             return [_failed("chromium", ShowrunError(
                 "capture_dependency_missing", "Playwright Chromium executable is missing.", remedy,
-            ), path=path)]
-        return [{"name": "chromium", "status": "ready", "path": path,
+            ), path=path, **node_info)]
+        return [{"name": "chromium", "status": "ready", "path": path, **node_info,
                  "verification": "Playwright driver and executable presence; browser was not launched."}]
     except Exception:
         return [_failed("chromium", ShowrunError(
             "capture_dependency_missing", "Playwright/Chromium readiness could not be checked.", remedy,
-        ))]
+        ), **node_info)]
 
 
 def retry_error(error, operation):
