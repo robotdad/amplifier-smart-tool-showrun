@@ -78,6 +78,15 @@ After changing PATH, restart the terminal and any calling agent/service.
 Verify `ffmpeg -version` and `ffprobe -version`, then run `showrun doctor`.
 Doctor is deterministic and provider-free: it reports executable paths/runnable
 versions, libx264 and Playwright/Chromium presence for default `--mode web`.
+For `--mode web`, Showrun verifies Playwright's Node.js 22+ runtime before
+starting the driver: it uses an explicit `PLAYWRIGHT_NODEJS_PATH` override when
+set (failing with `node_override_invalid` if empty, non-executable, or below
+Node.js 22), otherwise uses Playwright's bundled `driver/node` (failing with
+`node_broken` without fallback if present but broken/non-executable/below 22),
+and falls back to a trusted host Node.js 22+ binary only when the bundled binary
+is genuinely absent (failing with `node_missing` if none is found, or
+`playwright_incomplete` if Playwright's driver script is missing). Ready and
+missing-Chromium checks include `node_source`, `node_version` and `node_path`.
 Choose `--mode macos` or `--mode windows` to check only that native platform and
 companion instead; `--mode inspect` checks media tools without an encoder/browser.
 Library equivalent: `Showrun.doctor(mode="web")`.

@@ -32,7 +32,10 @@ except ImportError:  # pragma: no cover - Windows
 MIN_NODE_MAJOR = 22
 PROBE_TIMEOUT_SECONDS = 5.0
 ENV_VAR_NAME = "PLAYWRIGHT_NODEJS_PATH"
-_VERSION_RE = re.compile(r"\Av(\d+)\.(\d+)\.(\d+)\Z")
+_VERSION_RE = re.compile(
+    r"\Av(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\Z",
+    re.ASCII,
+)
 _PROBE_SCRIPT = "JSON.stringify({v:process.version,e:process.execPath})"
 _PROBE_ENV_ALLOWLIST = (
     "HOME",
@@ -76,13 +79,24 @@ class NodeRuntimeError(RuntimeError):
 
 
 def parse_node_version(raw: str) -> tuple[int, int, int] | None:
-    """Parse a strict release Node.js version string (`vMAJOR.MINOR.PATCH`)."""
+    """Parse a strict ASCII bounded release Node.js version string (`vMAJOR.MINOR.PATCH`)."""
     if not isinstance(raw, str):
         return None
     match = _VERSION_RE.match(raw)
     if not match:
         return None
-    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    try:
+        return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError:
+        return None
+
+
+def _has_surrogates(raw: str) -> bool:
+    return any(0xD800 <= ord(ch) <= 0xDFFF for ch in raw)
+
+
+def _make_posix_path(raw: str) -> PurePath:
+    return Path(raw) if sys.platform != "win32" else PurePosixPath(raw)
 
 
 def _default_euid() -> int:
@@ -242,22 +256,25 @@ def _posix_mode_and_owner_trusted(
 
 def _collect_posix_roots(
     paths: Sequence[str | PurePath],
-    resolve_fn: Callable[[Path], Path],
+    resolve_fn: Callable[[PurePath], PurePath],
 ) -> list[PurePosixPath]:
     result: list[PurePosixPath] = []
     seen: set[tuple[str, ...]] = set()
     for item in paths:
         raw = str(item)
-        if not raw or not raw.startswith("/"):
+        if not raw or not raw.startswith("/") or "\x00" in raw or _has_surrogates(raw):
             continue
         norm = PurePosixPath(posixpath.normpath(raw))
         if norm.parts not in seen:
             seen.add(norm.parts)
             result.append(norm)
         try:
-            resolved = PurePosixPath(str(resolve_fn(Path(str(norm)))))
-        except (OSError, RuntimeError):
+            resolved_raw = str(resolve_fn(_make_posix_path(str(norm))))
+        except (OSError, RuntimeError, ValueError, UnicodeError):
             continue
+        if not resolved_raw.startswith("/") or "\x00" in resolved_raw or _has_surrogates(resolved_raw):
+            continue
+        resolved = PurePosixPath(posixpath.normpath(resolved_raw))
         if resolved.is_absolute() and resolved.parts not in seen:
             seen.add(resolved.parts)
             result.append(resolved)
@@ -286,7 +303,7 @@ def is_trusted_node_path(
     outside platform trust boundaries.
     """
     raw = str(path) if path is not None else ""
-    if not raw or "\x00" in raw:
+    if not raw or "\x00" in raw or _has_surrogates(raw):
         return False
 
     eff_platform = sys.platform if platform is None else platform
@@ -347,9 +364,9 @@ def _is_trusted_windows_path(
 
     try:
         resolved = _win_resolve(original)
-    except (OSError, RuntimeError):
+    except (OSError, RuntimeError, ValueError, UnicodeError):
         return False
-    if resolved is None:
+    if resolved is None or "\x00" in str(resolved) or _has_surrogates(str(resolved)):
         return False
 
     if resolved.suffix.lower() != ".exe":
@@ -364,6 +381,11 @@ def _is_trusted_windows_path(
             val = _env_get_ci(env, key)
             if val:
                 raw_temps.append(val)
+        for key in ("SystemRoot", "WINDIR"):
+            sysroot = _env_get_ci(env, key)
+            if sysroot:
+                raw_temps.append(str(PureWindowsPath(sysroot) / "Temp"))
+        raw_temps.append(r"C:\Windows\Temp")
         if sys.platform == "win32":
             raw_temps.append(tempfile.gettempdir())
     temp_roots = [p for r in raw_temps if (p := _normalize_windows_path(r)) is not None]
@@ -391,9 +413,10 @@ def _is_trusted_windows_path(
         if _win_in_blocked_dir(candidate, temp_roots, cwd_roots, home_roots):
             return False
 
-    # Trusted Windows roots: %ProgramFiles%, %ProgramFiles(x86)%, %SystemRoot%, %USERPROFILE%.
+    # Trusted Windows roots: ONLY %ProgramFiles%, %ProgramFiles(x86)%, and %USERPROFILE%
+    # (never %SystemRoot%, which contains writable directories like C:\Windows\Temp and C:\Windows\Tasks).
     allowed_roots: list[PureWindowsPath] = []
-    for key in ("ProgramFiles", "ProgramFiles(x86)", "SystemRoot", "USERPROFILE"):
+    for key in ("ProgramFiles", "ProgramFiles(x86)", "USERPROFILE"):
         val = _env_get_ci(env, key)
         if val:
             root = _normalize_windows_path(val)
@@ -408,14 +431,14 @@ def _is_trusted_windows_path(
 
     try:
         st = stat_fn(resolved)
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
     try:
         if not access_fn(resolved, os.X_OK):
             return False
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return False
     return True
 
@@ -440,10 +463,12 @@ def _is_trusted_posix_path(
     if not original.is_absolute():
         return False
 
-    def _posix_resolve(p: PurePath) -> Path:
+    def _posix_resolve(p: PurePath) -> PurePath:
         if resolve_fn is not None:
-            return Path(str(resolve_fn(p)))
-        return Path(str(p)).resolve(strict=True)
+            return resolve_fn(p)
+        if sys.platform != "win32":
+            return Path(str(p)).resolve(strict=True)
+        return PurePosixPath(posixpath.normpath(str(p)))
 
     eff_euid = _default_euid() if euid is None else euid
     allowed_uids = {0, eff_euid} if eff_euid >= 0 else {0}
@@ -451,16 +476,24 @@ def _is_trusted_posix_path(
 
     # Check symlink ownership if the original entry is a symlink (symlinks have 0o777 mode on Linux).
     try:
-        lst = lstat_fn(Path(str(original)))
-    except OSError:
+        lst = lstat_fn(_make_posix_path(str(original)))
+    except (OSError, ValueError, UnicodeError):
         return False
     if stat.S_ISLNK(lst.st_mode) and lst.st_uid not in allowed_uids:
         return False
 
     try:
-        resolved = PurePosixPath(str(_posix_resolve(Path(str(original)))))
-    except (OSError, RuntimeError):
+        resolved_raw = str(_posix_resolve(_make_posix_path(str(original))))
+    except (OSError, RuntimeError, ValueError, UnicodeError):
         return False
+    if (
+        not resolved_raw.startswith("/")
+        or "\x00" in resolved_raw
+        or _has_surrogates(resolved_raw)
+        or ".." in PurePosixPath(resolved_raw).parts
+    ):
+        return False
+    resolved = PurePosixPath(posixpath.normpath(resolved_raw))
     if not resolved.is_absolute():
         return False
 
@@ -502,10 +535,10 @@ def _is_trusted_posix_path(
             return False
 
     # Verify resolved target is a trusted, regular, executable file.
-    resolved_path = Path(str(resolved))
+    resolved_path = _make_posix_path(str(resolved))
     try:
         st = stat_fn(resolved_path)
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
@@ -514,7 +547,7 @@ def _is_trusted_posix_path(
     try:
         if not access_fn(resolved_path, os.X_OK):
             return False
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return False
     if not _posix_mode_and_owner_trusted(st, allowed_uids, allowed_gids):
         return False
@@ -527,8 +560,8 @@ def _is_trusted_posix_path(
                 continue
             checked_dirs.add(ancestor)
             try:
-                dst = stat_fn(Path(str(ancestor)))
-            except OSError:
+                dst = stat_fn(_make_posix_path(str(ancestor)))
+            except (OSError, ValueError, UnicodeError):
                 return False
             if not stat.S_ISDIR(dst.st_mode):
                 return False
@@ -543,7 +576,7 @@ def probe_node(
     platform: str | None = None,
     env: Mapping[str, str] | None = None,
     timeout: float = PROBE_TIMEOUT_SECONDS,
-    run_fn: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    run_fn: Callable[..., subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]] | None = None,
 ) -> NodeProbeResult | None:
     """Query a Node.js executable for its version and real execPath in a hardened subprocess."""
     eff_platform = sys.platform if platform is None else platform
@@ -565,7 +598,8 @@ def probe_node(
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
-        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "timeout": timeout,
         "cwd": neutral_cwd,
         "env": minimal_env,
@@ -576,11 +610,17 @@ def probe_node(
 
     try:
         completed = eff_run([str(path), "-p", _PROBE_SCRIPT], **kwargs)
-    except (OSError, subprocess.SubprocessError, ValueError):
+    except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
         return None
     if completed.returncode != 0:
         return None
-    raw_out = (completed.stdout or "").strip()
+    raw_stdout = completed.stdout
+    if isinstance(raw_stdout, bytes):
+        raw_out = raw_stdout.decode("utf-8", errors="replace").strip()
+    elif isinstance(raw_stdout, str):
+        raw_out = raw_stdout.strip()
+    else:
+        return None
     if not raw_out:
         return None
     try:
@@ -638,43 +678,50 @@ def _fixed_node_candidates(
 
     if platform == "darwin":
         candidates.extend([
-            Path("/opt/homebrew/bin/node"),
-            Path("/opt/homebrew/opt/node/bin/node"),
+            _make_posix_path("/opt/homebrew/bin/node"),
+            _make_posix_path("/opt/homebrew/opt/node/bin/node"),
         ])
-        candidates.extend(_safe_glob(Path("/opt/homebrew/opt"), "node@*/bin/node"))
+        if sys.platform != "win32":
+            candidates.extend(_safe_glob(Path("/opt/homebrew/opt"), "node@*/bin/node"))
         candidates.extend([
-            Path("/usr/local/bin/node"),
-            Path("/usr/local/opt/node/bin/node"),
+            _make_posix_path("/usr/local/bin/node"),
+            _make_posix_path("/usr/local/opt/node/bin/node"),
         ])
-        candidates.extend(_safe_glob(Path("/usr/local/opt"), "node@*/bin/node"))
-        candidates.append(Path("/usr/bin/node"))
+        if sys.platform != "win32":
+            candidates.extend(_safe_glob(Path("/usr/local/opt"), "node@*/bin/node"))
+        candidates.append(_make_posix_path("/usr/bin/node"))
     else:
         candidates.extend([
-            Path("/usr/local/bin/node"),
-            Path("/usr/bin/node"),
-            Path("/snap/bin/node"),
-            Path("/home/linuxbrew/.linuxbrew/bin/node"),
+            _make_posix_path("/usr/local/bin/node"),
+            _make_posix_path("/usr/bin/node"),
+            _make_posix_path("/snap/bin/node"),
+            _make_posix_path("/home/linuxbrew/.linuxbrew/bin/node"),
         ])
 
     user_home_str = str(home) if home is not None else env.get("HOME", "")
     if user_home_str and user_home_str.startswith("/"):
-        uh = Path(user_home_str)
-        candidates.extend(_safe_glob(uh / ".nvm" / "versions" / "node", "*/bin/node"))
-        candidates.extend(_safe_glob(uh / ".fnm" / "node-versions", "*/installation/bin/node"))
-        if platform == "darwin":
-            candidates.extend(
-                _safe_glob(
-                    uh / "Library" / "Application Support" / "fnm" / "node-versions",
-                    "*/installation/bin/node",
+        uh_pure = _make_posix_path(user_home_str)
+        if sys.platform != "win32":
+            uh = Path(user_home_str)
+            candidates.extend(_safe_glob(uh / ".nvm" / "versions" / "node", "*/bin/node"))
+            candidates.extend(_safe_glob(uh / ".fnm" / "node-versions", "*/installation/bin/node"))
+            if platform == "darwin":
+                candidates.extend(
+                    _safe_glob(
+                        uh / "Library" / "Application Support" / "fnm" / "node-versions",
+                        "*/installation/bin/node",
+                    )
                 )
-            )
-        candidates.extend(_safe_glob(uh / ".local" / "share" / "fnm" / "node-versions", "*/installation/bin/node"))
-        candidates.append(uh / ".volta" / "bin" / "node")
-        candidates.extend(_safe_glob(uh / ".volta" / "tools" / "image" / "node", "*/bin/node"))
-        candidates.extend(_safe_glob(uh / ".asdf" / "installs" / "nodejs", "*/bin/node"))
-        candidates.extend(_safe_glob(uh / ".local" / "share" / "mise" / "installs" / "node", "*/bin/node"))
-        candidates.extend(_safe_glob(uh / ".nodenv" / "versions", "*/bin/node"))
-        candidates.append(uh / ".local" / "bin" / "node")
+            candidates.extend(_safe_glob(uh / ".local" / "share" / "fnm" / "node-versions", "*/installation/bin/node"))
+            candidates.append(uh / ".volta" / "bin" / "node")
+            candidates.extend(_safe_glob(uh / ".volta" / "tools" / "image" / "node", "*/bin/node"))
+            candidates.extend(_safe_glob(uh / ".asdf" / "installs" / "nodejs", "*/bin/node"))
+            candidates.extend(_safe_glob(uh / ".local" / "share" / "mise" / "installs" / "node", "*/bin/node"))
+            candidates.extend(_safe_glob(uh / ".nodenv" / "versions", "*/bin/node"))
+            candidates.append(uh / ".local" / "bin" / "node")
+        else:
+            candidates.append(uh_pure / ".volta" / "bin" / "node")
+            candidates.append(uh_pure / ".local" / "bin" / "node")
 
     return candidates
 
@@ -695,7 +742,7 @@ def _path_env_candidates(platform: str, env: Mapping[str, str]) -> list[PurePath
             if normalized is not None:
                 candidates.append(normalized / exe_name)
         else:
-            if entry.startswith("/"):
+            if entry.startswith("/") and ".." not in PurePosixPath(entry).parts:
                 candidates.append(PurePosixPath(posixpath.normpath(entry)) / exe_name)
     return candidates
 
@@ -731,7 +778,9 @@ def discover_host_node(
     candidates: list[PurePath] = []
     if fixed_candidates is not None:
         for item in fixed_candidates:
-            candidates.append(PureWindowsPath(str(item)) if eff_platform == "win32" else Path(str(item)))
+            candidates.append(
+                PureWindowsPath(str(item)) if eff_platform == "win32" else _make_posix_path(str(item))
+            )
     else:
         candidates.extend(_fixed_node_candidates(eff_platform, eff_env, home))
 
@@ -762,31 +811,38 @@ def discover_host_node(
                 resolved = str(resolve_fn(candidate))
             elif eff_platform == "win32" and sys.platform != "win32":
                 resolved = str(candidate)
+            elif eff_platform != "win32" and sys.platform == "win32":
+                resolved = str(candidate)
             else:
                 resolved = str(Path(str(candidate)).resolve(strict=True))
-        except (OSError, RuntimeError):
+        except (OSError, RuntimeError, ValueError, UnicodeError):
             resolved = str(candidate)
-        return resolved.casefold() if eff_platform == "win32" else resolved
+        if eff_platform == "win32":
+            return ntpath.normpath(resolved).casefold()
+        return posixpath.normpath(resolved)
 
     best: tuple[tuple[int, int, int], int, str, str] | None = None
     seen: set[str] = set()
 
     for index, candidate in enumerate(candidates):
-        if not _trust(candidate):
-            continue
-        key = _dedup_key(candidate)
-        if key in seen:
-            continue
-        seen.add(key)
+        try:
+            if not _trust(candidate):
+                continue
+            key = _dedup_key(candidate)
+            if key in seen:
+                continue
+            seen.add(key)
 
-        probed = eff_probe(candidate)
-        if probed is None:
-            continue
-        parsed = parse_node_version(probed.version)
-        if parsed is None or parsed[0] < min_major:
-            continue
-        # Re-check execPath after probe to see through shims (e.g. volta/asdf/mise).
-        if not _trust(probed.exec_path):
+            probed = eff_probe(candidate)
+            if probed is None:
+                continue
+            parsed = parse_node_version(probed.version)
+            if parsed is None or parsed[0] < min_major:
+                continue
+            # Re-check execPath after probe to see through shims (e.g. volta/asdf/mise).
+            if not _trust(probed.exec_path):
+                continue
+        except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
             continue
 
         if best is None or parsed > best[0]:
@@ -816,9 +872,12 @@ def _is_executable_regular_file(
     stat_fn: Callable[[PurePath], os.stat_result],
     access_fn: Callable[[PurePath, int], bool],
 ) -> bool:
+    raw = str(path)
+    if not raw or "\x00" in raw or _has_surrogates(raw):
+        return False
     try:
         st = stat_fn(path)
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
@@ -830,7 +889,7 @@ def _is_executable_regular_file(
             return False
     try:
         return bool(access_fn(path, os.X_OK))
-    except OSError:
+    except (OSError, ValueError, UnicodeError):
         return False
 
 
@@ -894,13 +953,15 @@ def ensure_playwright_nodejs(
             resolved_driver_dir: PurePath = _default_driver_dir()
         else:
             resolved_driver_dir = (
-                PureWindowsPath(str(driver_dir)) if eff_platform == "win32" else Path(str(driver_dir))
+                PureWindowsPath(str(driver_dir))
+                if eff_platform == "win32"
+                else _make_posix_path(str(driver_dir))
             )
 
         cli_js = resolved_driver_dir / "package" / "cli.js"
         try:
             cli_stat = eff_stat(cli_js)
-        except OSError:
+        except (OSError, ValueError, UnicodeError):
             raise NodeRuntimeError(
                 "playwright_incomplete",
                 f"Playwright driver script is missing: {cli_js}",
@@ -915,21 +976,21 @@ def ensure_playwright_nodejs(
                 path=str(cli_js),
             )
 
-        # 2. Check PLAYWRIGHT_NODEJS_PATH (distinguishing user overrides from our managed fallback).
-        current_env = target_env.get(ENV_VAR_NAME)
+        # 2. Check PLAYWRIGHT_NODEJS_PATH (distinguishing unset vs empty/blank vs managed fallback).
+        current_env = target_env[ENV_VAR_NAME] if ENV_VAR_NAME in target_env else None
         is_managed = _is_managed_env_value(target_env, current_env)
 
-        if current_env and not is_managed:
+        if current_env is not None and not is_managed:
             override_raw = current_env
             if not override_raw.strip():
                 raise NodeRuntimeError(
                     "node_override_invalid",
-                    f"{ENV_VAR_NAME} is set to a blank value.",
+                    f"{ENV_VAR_NAME} is set to an empty or blank value.",
                     _node_override_remedy(min_major),
                     path=override_raw,
                 )
             override_path: PurePath = (
-                PureWindowsPath(override_raw) if eff_platform == "win32" else Path(override_raw)
+                PureWindowsPath(override_raw) if eff_platform == "win32" else _make_posix_path(override_raw)
             )
             if not _is_executable_regular_file(
                 override_path, platform=eff_platform, stat_fn=eff_stat, access_fn=eff_access
@@ -940,11 +1001,25 @@ def ensure_playwright_nodejs(
                     _node_override_remedy(min_major),
                     path=override_raw,
                 )
-            probed = eff_probe(override_path)
+            try:
+                probed = eff_probe(override_path)
+            except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+                probed = None
             if probed is None or not probed.version:
                 raise NodeRuntimeError(
                     "node_override_invalid",
                     f"{ENV_VAR_NAME} could not run as Node.js: {override_raw}",
+                    _node_override_remedy(min_major),
+                    path=override_raw,
+                )
+            parsed_override = parse_node_version(probed.version)
+            if parsed_override is None or parsed_override[0] < min_major:
+                raise NodeRuntimeError(
+                    "node_override_invalid",
+                    (
+                        f"{ENV_VAR_NAME} resolved to unsupported Node.js version {probed.version!r} "
+                        f"(requires Node.js {min_major}+ release): {override_raw}"
+                    ),
                     _node_override_remedy(min_major),
                     path=override_raw,
                 )
@@ -960,7 +1035,7 @@ def ensure_playwright_nodejs(
             eff_lstat(bundled_node)
         except FileNotFoundError:
             bundled_absent = True
-        except OSError:
+        except (OSError, ValueError, UnicodeError):
             raise NodeRuntimeError(
                 "node_broken",
                 f"Playwright's bundled Node.js runtime could not be inspected: {bundled_node}",
@@ -978,11 +1053,25 @@ def ensure_playwright_nodejs(
                     _node_broken_remedy(eff_platform, min_major),
                     path=str(bundled_node),
                 )
-            probed = eff_probe(bundled_node)
+            try:
+                probed = eff_probe(bundled_node)
+            except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+                probed = None
             if probed is None or not probed.version:
                 raise NodeRuntimeError(
                     "node_broken",
                     f"Playwright's bundled Node.js runtime failed to start: {bundled_node}",
+                    _node_broken_remedy(eff_platform, min_major),
+                    path=str(bundled_node),
+                )
+            parsed_bundled = parse_node_version(probed.version)
+            if parsed_bundled is None or parsed_bundled[0] < min_major:
+                raise NodeRuntimeError(
+                    "node_broken",
+                    (
+                        f"Playwright's bundled Node.js runtime reported unsupported Node.js version "
+                        f"{probed.version!r} (requires Node.js {min_major}+ release): {bundled_node}"
+                    ),
                     _node_broken_remedy(eff_platform, min_major),
                     path=str(bundled_node),
                 )
@@ -993,54 +1082,59 @@ def ensure_playwright_nodejs(
         # 4. Bundled Node is genuinely absent: validate previously managed fallback or discover host Node.
         if is_managed and current_env:
             managed_path: PurePath = (
-                PureWindowsPath(current_env) if eff_platform == "win32" else Path(current_env)
+                PureWindowsPath(current_env)
+                if eff_platform == "win32"
+                else _make_posix_path(current_env)
             )
             eff_euid = (
                 _default_euid()
                 if (euid is None and eff_platform != "win32")
                 else (euid if euid is not None else -1)
             )
-            if is_trusted_node_path(
-                managed_path,
-                platform=eff_platform,
-                env=target_env,
-                cwd=cwd,
-                home=home,
-                temp_dirs=temp_dirs,
-                euid=eff_euid,
-                allowed_group_gids=allowed_group_gids,
-                stat_fn=eff_stat,
-                lstat_fn=eff_lstat,
-                access_fn=eff_access,
-                resolve_fn=resolve_fn,
-            ):
-                probed = eff_probe(managed_path)
-                if probed is not None:
-                    parsed = parse_node_version(probed.version)
-                    if (
-                        parsed is not None
-                        and parsed[0] >= min_major
-                        and is_trusted_node_path(
-                            probed.exec_path,
-                            platform=eff_platform,
-                            env=target_env,
-                            cwd=cwd,
-                            home=home,
-                            temp_dirs=temp_dirs,
-                            euid=eff_euid,
-                            allowed_group_gids=allowed_group_gids,
-                            stat_fn=eff_stat,
-                            lstat_fn=eff_lstat,
-                            access_fn=eff_access,
-                            resolve_fn=resolve_fn,
-                        )
-                    ):
-                        _set_managed_env(target_env, probed.exec_path)
-                        return NodeResolution(
-                            source="host_fallback",
-                            path=probed.exec_path,
-                            version=probed.version,
-                        )
+            try:
+                if is_trusted_node_path(
+                    managed_path,
+                    platform=eff_platform,
+                    env=target_env,
+                    cwd=cwd,
+                    home=home,
+                    temp_dirs=temp_dirs,
+                    euid=eff_euid,
+                    allowed_group_gids=allowed_group_gids,
+                    stat_fn=eff_stat,
+                    lstat_fn=eff_lstat,
+                    access_fn=eff_access,
+                    resolve_fn=resolve_fn,
+                ):
+                    probed = eff_probe(managed_path)
+                    if probed is not None:
+                        parsed = parse_node_version(probed.version)
+                        if (
+                            parsed is not None
+                            and parsed[0] >= min_major
+                            and is_trusted_node_path(
+                                probed.exec_path,
+                                platform=eff_platform,
+                                env=target_env,
+                                cwd=cwd,
+                                home=home,
+                                temp_dirs=temp_dirs,
+                                euid=eff_euid,
+                                allowed_group_gids=allowed_group_gids,
+                                stat_fn=eff_stat,
+                                lstat_fn=eff_lstat,
+                                access_fn=eff_access,
+                                resolve_fn=resolve_fn,
+                            )
+                        ):
+                            _set_managed_env(target_env, probed.exec_path)
+                            return NodeResolution(
+                                source="host_fallback",
+                                path=probed.exec_path,
+                                version=probed.version,
+                            )
+            except (OSError, ValueError, UnicodeError, subprocess.SubprocessError):
+                pass
             _clear_managed_env(target_env, pop_env=True)
 
         discovered = discover_host_node(

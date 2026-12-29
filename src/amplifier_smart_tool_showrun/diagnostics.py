@@ -137,7 +137,7 @@ async def backend_checks(mode):
     from .node_runtime import NodeRuntimeError, ensure_playwright_nodejs
 
     try:
-        node = ensure_playwright_nodejs(allow_path=True)
+        node = await asyncio.to_thread(ensure_playwright_nodejs, allow_path=True)
     except NodeRuntimeError as exc:
         check_name = "playwright" if exc.code == "playwright_incomplete" else "playwright_node"
         details = {"path": exc.path} if exc.path is not None else {}

@@ -260,6 +260,15 @@ def test_unsupported_native_does_not_block_inspection(monkeypatch, media_tools):
 def test_web_doctor_checks_only_driver_and_executable(tmp_path, monkeypatch, media_tools):
     import playwright.async_api
 
+    from amplifier_smart_tool_showrun import node_runtime
+
+    monkeypatch.setattr(
+        node_runtime,
+        "ensure_playwright_nodejs",
+        lambda **kwargs: node_runtime.NodeResolution(
+            source="bundled", path="/fake/playwright/driver/node", version="v26.15.1"
+        ),
+    )
     browser = tmp_path / "chromium"
     class Driver:
         async def __aenter__(self):

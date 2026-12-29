@@ -7,8 +7,10 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import threading
-from pathlib import Path, PurePath, PureWindowsPath
+import time
+from pathlib import Path, PurePath, PurePosixPath, PureWindowsPath
 from types import SimpleNamespace
 
 import pytest
@@ -46,7 +48,7 @@ class FakePosixFS:
         self.executable_override: dict[str, bool] = {}
 
     def add_dir(self, path: str, *, mode: int = 0o755, uid: int = 0, gid: int = 0) -> None:
-        p = Path(path)
+        p = PurePosixPath(path)
         for parent in reversed(p.parents):
             sp = str(parent)
             if sp not in self.entries:
@@ -62,7 +64,7 @@ class FakePosixFS:
         gid: int = 0,
         executable: bool | None = None,
     ) -> None:
-        p = Path(path)
+        p = PurePosixPath(path)
         for parent in reversed(p.parents):
             sp = str(parent)
             if sp not in self.entries:
@@ -70,16 +72,18 @@ class FakePosixFS:
         self.entries[str(p)] = _stat_result(stat.S_IFREG | mode, uid=uid, gid=gid)
         if executable is not None:
             self.executable_override[str(p)] = executable
+        else:
+            self.executable_override.pop(str(p), None)
 
     def add_symlink(self, path: str, target: str, *, uid: int = 0) -> None:
-        p = Path(path)
+        p = PurePosixPath(path)
         for parent in reversed(p.parents):
             sp = str(parent)
             if sp not in self.entries:
                 self.entries[sp] = _stat_result(stat.S_IFDIR | 0o755, uid=0, gid=0)
         self.symlinks[str(p)] = (target, uid)
 
-    def resolve(self, path: PurePath) -> Path:
+    def resolve(self, path: PurePath) -> PurePosixPath:
         cur = str(path)
         seen: set[str] = set()
         while cur in self.symlinks:
@@ -89,7 +93,7 @@ class FakePosixFS:
             cur = self.symlinks[cur][0]
         if cur not in self.entries:
             raise FileNotFoundError(cur)
-        return Path(cur)
+        return PurePosixPath(cur)
 
     def lstat(self, path: PurePath) -> os.stat_result:
         sp = str(path)
@@ -150,10 +154,12 @@ def reset_managed_state():
 @pytest.mark.parametrize(
     "raw,expected",
     [
+        ("v0.0.0", (0, 0, 0)),
         ("v22.0.0", (22, 0, 0)),
         ("v22.14.3", (22, 14, 3)),
         ("v24.1.0", (24, 1, 0)),
         ("v26.15.1", (26, 15, 1)),
+        ("v999999999.999999999.999999999", (999999999, 999999999, 999999999)),
     ],
 )
 def test_parse_node_version_accepts_strict_release_versions(raw, expected):
@@ -171,6 +177,15 @@ def test_parse_node_version_accepts_strict_release_versions(raw, expected):
         "v22.14",
         "v22.14.0\n",
         " v22.14.0",
+        "v22.14.0 ",
+        "v\uff12\uff12.\uff10.\uff10",  # fullwidth Unicode digits
+        "v\u0662\u0662.\u0660.\u0660",  # Arabic-Indic Unicode digits
+        "v022.00.01",
+        "v022.0.0",
+        "v22.00.1",
+        "v22.0.01",
+        "v1000000000.0.0",
+        "v" + ("9" * 5000) + ".0.0",
         "",
         "not-a-version",
     ],
@@ -201,6 +216,7 @@ def test_posix_trust_rejects_untrusted_paths_modes_and_owners():
     fs.add_file("/workspace/project/node", mode=0o755, uid=501, gid=20)
     fs.add_file("/workspace/project/sub/node", mode=0o755, uid=501, gid=20)
     fs.add_file("/opt/world/node", mode=0o777, uid=501, gid=20)
+    fs.add_file("/opt/world_other/node", mode=0o757, uid=501, gid=20)
     fs.add_dir("/opt/world_dir", mode=0o777, uid=501, gid=20)
     fs.add_file("/opt/world_dir/node", mode=0o755, uid=501, gid=20)
     fs.add_dir("/opt/staff_writable", mode=0o775, uid=501, gid=20)
@@ -223,6 +239,7 @@ def test_posix_trust_rejects_untrusted_paths_modes_and_owners():
         "/workspace/project/node",
         "/workspace/project/sub/node",
         "/opt/world/node",
+        "/opt/world_other/node",
         "/opt/world_dir/node",
         "/opt/staff_writable/node",
         "/opt/other_owner/node",
@@ -232,8 +249,49 @@ def test_posix_trust_rejects_untrusted_paths_modes_and_owners():
         "/opt/bad_link/node",
         "/tmp/link_to_usr_node",
         "/opt/foreign_link/node",
+        "/opt/\ud800/node",
+        "/opt/null\x00/node",
     ):
         assert is_trusted_node_path(bad, **fs.kwargs()) is False, bad
+
+
+def test_posix_trust_checks_both_original_and_resolved_ancestors():
+    fs = FakePosixFS(euid=501, allowed_gids={0, 80})
+    fs.add_file("/usr/bin/node", mode=0o755, uid=0, gid=0)
+
+    # Untrusted ORIGINAL ancestor (world-writable dir) -> symlink to trusted /usr/bin/node
+    fs.add_dir("/opt/bad_orig_ww", mode=0o777, uid=501, gid=20)
+    fs.add_dir("/opt/bad_orig_ww/bin", mode=0o755, uid=501, gid=20)
+    fs.add_symlink("/opt/bad_orig_ww/bin/node", "/usr/bin/node", uid=501)
+
+    # Untrusted ORIGINAL ancestor (foreign owner) -> symlink to trusted /usr/bin/node
+    fs.add_dir("/opt/bad_orig_owner", mode=0o755, uid=999, gid=20)
+    fs.add_dir("/opt/bad_orig_owner/bin", mode=0o755, uid=501, gid=20)
+    fs.add_symlink("/opt/bad_orig_owner/bin/node", "/usr/bin/node", uid=501)
+
+    # Trusted ORIGINAL ancestor -> symlink to target under untrusted RESOLVED ancestor (world-writable)
+    fs.add_dir("/opt/good_orig", mode=0o755, uid=501, gid=80)
+    fs.add_dir("/opt/bad_resolved_ww", mode=0o777, uid=501, gid=20)
+    fs.add_dir("/opt/bad_resolved_ww/bin", mode=0o755, uid=501, gid=20)
+    fs.add_file("/opt/bad_resolved_ww/bin/node", mode=0o755, uid=501, gid=20)
+    fs.add_symlink("/opt/good_orig/node_ww", "/opt/bad_resolved_ww/bin/node", uid=501)
+
+    # Trusted ORIGINAL ancestor -> symlink to target under untrusted RESOLVED ancestor (foreign owner)
+    fs.add_dir("/opt/bad_resolved_owner", mode=0o755, uid=999, gid=20)
+    fs.add_dir("/opt/bad_resolved_owner/bin", mode=0o755, uid=501, gid=20)
+    fs.add_file("/opt/bad_resolved_owner/bin/node", mode=0o755, uid=501, gid=20)
+    fs.add_symlink("/opt/good_orig/node_owner", "/opt/bad_resolved_owner/bin/node", uid=501)
+
+    # Control: both original and resolved ancestors trusted -> True
+    fs.add_dir("/opt/good_resolved/bin", mode=0o755, uid=501, gid=80)
+    fs.add_file("/opt/good_resolved/bin/node", mode=0o755, uid=501, gid=80)
+    fs.add_symlink("/opt/good_orig/node_ok", "/opt/good_resolved/bin/node", uid=501)
+
+    assert is_trusted_node_path("/opt/bad_orig_ww/bin/node", **fs.kwargs()) is False
+    assert is_trusted_node_path("/opt/bad_orig_owner/bin/node", **fs.kwargs()) is False
+    assert is_trusted_node_path("/opt/good_orig/node_ww", **fs.kwargs()) is False
+    assert is_trusted_node_path("/opt/good_orig/node_owner", **fs.kwargs()) is False
+    assert is_trusted_node_path("/opt/good_orig/node_ok", **fs.kwargs()) is True
 
 
 def test_posix_trust_cwd_root_or_home_allows_legitimate_descendants():
@@ -266,6 +324,8 @@ def test_windows_trust_roots_temp_cwd_and_unc():
         r"c:\program files\nodejs\node.exe",
         r"c:\program files (x86)\nodejs\node.exe",
         r"c:\windows\system32\node.exe",
+        r"c:\windows\temp\node.exe",
+        r"c:\windows\tasks\node.exe",
         r"c:\users\dev\appdata\local\programs\nodejs\node.exe",
         r"c:\users\dev\appdata\local\temp\node.exe",
         r"c:\users\dev\repo\node.exe",
@@ -290,12 +350,14 @@ def test_windows_trust_roots_temp_cwd_and_unc():
     for good in (
         r"C:\Program Files\nodejs\node.exe",
         r"C:\Program Files (x86)\nodejs\node.exe",
-        r"C:\Windows\System32\node.exe",
         r"C:\Users\dev\AppData\Local\Programs\nodejs\node.exe",
     ):
         assert is_trusted_node_path(good, **kw) is True, good
 
     for bad in (
+        r"C:\Windows\Temp\node.exe",
+        r"C:\Windows\Tasks\node.exe",
+        r"C:\Windows\System32\node.exe",
         r"C:\Users\dev\AppData\Local\Temp\node.exe",
         r"C:\Users\dev\repo\node.exe",
         r"C:\Tools\node.exe",
@@ -334,6 +396,9 @@ def test_probe_node_hardened_invocation_posix_and_windows():
     assert kwargs["shell"] is False
     assert kwargs["timeout"] == 5.0
     assert kwargs["cwd"] == "/"
+    assert kwargs["encoding"] == "utf-8"
+    assert kwargs["errors"] == "replace"
+    assert "text" not in kwargs
     assert "NODE_OPTIONS" not in kwargs["env"]
     assert "LD_PRELOAD" not in kwargs["env"]
     assert "DYLD_INSERT_LIBRARIES" not in kwargs["env"]
@@ -345,8 +410,53 @@ def test_probe_node_hardened_invocation_posix_and_windows():
     probe_node(r"C:\Program Files\nodejs\node.exe", platform="win32", env=win_env, run_fn=fake_run)
     _, win_kwargs = captured[0]
     assert win_kwargs["cwd"] == r"C:\Windows"
+    assert win_kwargs["encoding"] == "utf-8"
+    assert win_kwargs["errors"] == "replace"
+    assert "text" not in win_kwargs
     assert win_kwargs["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
     assert "NODE_OPTIONS" not in win_kwargs["env"]
+
+
+def test_probe_node_decodes_utf8_non_ascii_paths_under_non_utf8_locale(tmp_path):
+    non_ascii_exec = "/Users/\u0418\u0432\u0430\u043d/jos\u00e9/node"
+    payload_bytes = (json.dumps({"v": "v22.14.0", "e": non_ascii_exec}, ensure_ascii=False) + "\n").encode(
+        "utf-8"
+    )
+
+    # 1. Verify raw UTF-8 bytes returned by a custom run_fn decode cleanly.
+    res_bytes = probe_node(
+        non_ascii_exec,
+        platform="linux",
+        env={"LC_ALL": "ru_RU.CP1251"},
+        run_fn=lambda argv, **kwargs: subprocess.CompletedProcess(argv, 0, stdout=payload_bytes, stderr=b""),
+    )
+    assert res_bytes == NodeProbeResult(version="v22.14.0", exec_path=non_ascii_exec)
+
+    # 2. Verify a real subprocess writing UTF-8 non-ASCII JSON decodes cleanly even under LC_ALL=C.
+    def real_non_utf8_subprocess(argv, **kwargs):
+        assert kwargs["encoding"] == "utf-8"
+        assert kwargs["errors"] == "replace"
+        sub_env = {**dict(kwargs["env"]), "LC_ALL": "C", "LANG": "C", "PYTHONUTF8": "0"}
+        emit = (
+            "import sys; "
+            f"sys.stdout.buffer.write({payload_bytes!r}); "
+            "sys.stdout.buffer.flush()"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", emit],
+            stdin=kwargs["stdin"],
+            stdout=kwargs["stdout"],
+            stderr=kwargs["stderr"],
+            encoding=kwargs["encoding"],
+            errors=kwargs["errors"],
+            timeout=kwargs["timeout"],
+            cwd=str(tmp_path),
+            env=sub_env,
+            shell=False,
+        )
+
+    res_real = probe_node(non_ascii_exec, platform="linux", env={}, run_fn=real_non_utf8_subprocess)
+    assert res_real == NodeProbeResult(version="v22.14.0", exec_path=non_ascii_exec)
 
 
 @pytest.mark.parametrize(
@@ -409,6 +519,81 @@ def test_discover_selects_highest_compliant_and_never_probes_untrusted():
     assert result == ("/opt/node24/bin/node", "v24.3.1")
     assert "/tmp/node" not in probed
     assert "/opt/world/node" not in probed
+
+
+def test_discover_rejects_below_floor_and_isolates_malformed_candidates():
+    fs = FakePosixFS(euid=501)
+    for p in (
+        "/opt/below22/node",
+        "/opt/unicode_digits/node",
+        "/opt/leading_zero/node",
+        "/opt/huge_ver/node",
+        "/opt/surrogate_exec/node",
+        "/opt/raise_val/node",
+        "/opt/raise_unicode/node",
+        "/opt/raise_os/node",
+        "/opt/raise_sub/node",
+        "/opt/stat_unicode/node",
+        "/opt/good22/node",
+    ):
+        fs.add_file(p, mode=0o755, uid=0, gid=0)
+
+    # First: a host with only Node v20.1.0 is rejected (strict >= 22 floor).
+    only_old = discover_host_node(
+        allow_path=False,
+        fixed_candidates=["/opt/below22/node"],
+        probe_fn=lambda p: NodeProbeResult("v20.1.0", str(p)),
+        **fs.kwargs(),
+    )
+    assert only_old is None
+
+    orig_stat = fs.stat
+
+    def raising_stat(p: PurePath) -> os.stat_result:
+        if str(p) == "/opt/stat_unicode/node":
+            raise UnicodeEncodeError("utf-8", "\ud800", 0, 1, "surrogates not allowed")
+        return orig_stat(p)
+
+    probe_outcomes: dict[str, NodeProbeResult | BaseException] = {
+        "/opt/below22/node": NodeProbeResult("v20.1.0", "/opt/below22/node"),
+        "/opt/unicode_digits/node": NodeProbeResult("v\uff12\uff12.\uff10.\uff10", "/opt/unicode_digits/node"),
+        "/opt/leading_zero/node": NodeProbeResult("v022.00.01", "/opt/leading_zero/node"),
+        "/opt/huge_ver/node": NodeProbeResult("v" + ("9" * 5000) + ".0.0", "/opt/huge_ver/node"),
+        "/opt/surrogate_exec/node": NodeProbeResult("v22.14.0", "/opt/\ud800/node"),
+        "/opt/raise_val/node": ValueError("bad value"),
+        "/opt/raise_unicode/node": UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad byte"),
+        "/opt/raise_os/node": OSError("broken pipe"),
+        "/opt/raise_sub/node": subprocess.TimeoutExpired(["/opt/raise_sub/node"], 5),
+        "/opt/good22/node": NodeProbeResult("v22.14.0", "/opt/good22/node"),
+    }
+
+    def flaky_probe(p: PurePath) -> NodeProbeResult | None:
+        outcome = probe_outcomes.get(str(p))
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    kw = {**fs.kwargs(), "stat_fn": raising_stat}
+    result = discover_host_node(
+        allow_path=False,
+        fixed_candidates=[
+            "/opt/\ud800/node",
+            "/opt/stat_unicode/node",
+            "/opt/below22/node",
+            "/opt/unicode_digits/node",
+            "/opt/leading_zero/node",
+            "/opt/huge_ver/node",
+            "/opt/surrogate_exec/node",
+            "/opt/raise_val/node",
+            "/opt/raise_unicode/node",
+            "/opt/raise_os/node",
+            "/opt/raise_sub/node",
+            "/opt/good22/node",
+        ],
+        probe_fn=flaky_probe,
+        **kw,
+    )
+    assert result == ("/opt/good22/node", "v22.14.0")
 
 
 def test_discover_shim_rechecks_execpath_trust():
@@ -523,22 +708,51 @@ def test_ensure_bundled_node_happy_path_and_broken_never_falls_back():
     assert ENV_VAR_NAME not in env
 
     # Present executable bundled node that fails probe -> node_broken (MUST NOT fall back!)
-    fs.add_file("/venv/playwright/driver/node", mode=0o755, uid=501)
+    fs.add_file("/venv/playwright/driver/node", mode=0o755, uid=501, executable=True)
+    probe_calls: list[str] = []
+
+    def fail_bundled_probe(p: PurePath) -> NodeProbeResult | None:
+        probe_calls.append(str(p))
+        return None if "driver/node" in str(p) else NodeProbeResult("v22.14.0", str(p))
+
     with pytest.raises(NodeRuntimeError) as exc_info2:
         ensure_playwright_nodejs(
             driver_dir="/venv/playwright/driver",
             env=env,
             fixed_candidates=["/opt/homebrew/bin/node"],
-            probe_fn=lambda p: None if "driver/node" in str(p) else NodeProbeResult("v22.14.0", str(p)),
+            probe_fn=fail_bundled_probe,
             **fs.kwargs(),
         )
     assert exc_info2.value.code == "node_broken"
+    assert probe_calls == ["/venv/playwright/driver/node"]
+    assert ENV_VAR_NAME not in env
+
+    # Present executable bundled node below >= 22 floor or prerelease -> node_broken (no fallback!)
+    for bad_version in ("v20.1.0", "v22.0.0-rc.1"):
+        bad_calls: list[str] = []
+
+        def old_bundled_probe(p: PurePath, ver: str = bad_version) -> NodeProbeResult | None:
+            bad_calls.append(str(p))
+            return NodeProbeResult(ver, str(p))
+
+        with pytest.raises(NodeRuntimeError) as exc_old:
+            ensure_playwright_nodejs(
+                driver_dir="/venv/playwright/driver",
+                env=env,
+                fixed_candidates=["/opt/homebrew/bin/node"],
+                probe_fn=old_bundled_probe,
+                **fs.kwargs(),
+            )
+        assert exc_old.value.code == "node_broken"
+        assert bad_calls == ["/venv/playwright/driver/node"]
+        assert ENV_VAR_NAME not in env
 
 
 def test_ensure_user_override_valid_and_stale_invalid():
     fs = FakePosixFS(euid=501)
     fs.add_file("/venv/playwright/driver/package/cli.js", mode=0o644, uid=501)
     fs.add_file("/custom/node", mode=0o755, uid=501)
+    fs.add_file("/opt/homebrew/bin/node", mode=0o755, uid=501, gid=80)
 
     env = {ENV_VAR_NAME: "/custom/node"}
     res = ensure_playwright_nodejs(
@@ -563,17 +777,33 @@ def test_ensure_user_override_valid_and_stale_invalid():
     assert exc_info.value.code == "node_override_invalid"
     assert stale_env[ENV_VAR_NAME] == "/missing/node"
 
-    # Blank user-supplied override -> node_override_invalid
-    blank_env = {ENV_VAR_NAME: "   "}
-    with pytest.raises(NodeRuntimeError) as exc_blank:
-        ensure_playwright_nodejs(
-            driver_dir="/venv/playwright/driver",
-            env=blank_env,
-            fixed_candidates=[],
-            probe_fn=lambda p: NodeProbeResult("v22.10.0", str(p)),
-            **fs.kwargs(),
-        )
-    assert exc_blank.value.code == "node_override_invalid"
+    # Empty string AND whitespace-only user overrides -> node_override_invalid (distinct from unset!)
+    for bad_raw in ("", "   "):
+        blank_env = {ENV_VAR_NAME: bad_raw}
+        with pytest.raises(NodeRuntimeError) as exc_blank:
+            ensure_playwright_nodejs(
+                driver_dir="/venv/playwright/driver",
+                env=blank_env,
+                fixed_candidates=["/opt/homebrew/bin/node"],
+                probe_fn=lambda p: NodeProbeResult("v22.10.0", str(p)),
+                **fs.kwargs(),
+            )
+        assert exc_blank.value.code == "node_override_invalid"
+        assert blank_env[ENV_VAR_NAME] == bad_raw
+
+    # User override below >= 22 floor or prerelease -> node_override_invalid (no fallback!)
+    for bad_version in ("v20.1.0", "v22.0.0-nightly20260101"):
+        old_env = {ENV_VAR_NAME: "/custom/node"}
+        with pytest.raises(NodeRuntimeError) as exc_old:
+            ensure_playwright_nodejs(
+                driver_dir="/venv/playwright/driver",
+                env=old_env,
+                fixed_candidates=["/opt/homebrew/bin/node"],
+                probe_fn=lambda p, ver=bad_version: NodeProbeResult(ver, str(p)),
+                **fs.kwargs(),
+            )
+        assert exc_old.value.code == "node_override_invalid"
+        assert old_env[ENV_VAR_NAME] == "/custom/node"
 
 
 def test_ensure_host_fallback_and_managed_env_lifecycle():
@@ -634,6 +864,70 @@ def test_ensure_host_fallback_and_managed_env_lifecycle():
     assert node_runtime._MANAGED_ENV_VALUE is None
 
 
+def test_ensure_managed_revalidation_checks_trust_and_floor():
+    fs = FakePosixFS(euid=501)
+    fs.add_file("/venv/playwright/driver/package/cli.js", mode=0o644, uid=501)
+    fs.add_file("/opt/homebrew/bin/node", mode=0o755, uid=501, gid=80)
+    fs.add_file("/usr/local/bin/node", mode=0o755, uid=0, gid=0)
+    fs.add_file("/opt/backup/node", mode=0o755, uid=0, gid=0)
+    fs.add_file("/tmp/evil/node", mode=0o755, uid=501, gid=20)
+
+    env: dict[str, str] = {}
+    versions = {
+        "/opt/homebrew/bin/node": NodeProbeResult("v22.14.0", "/opt/homebrew/bin/node"),
+        "/usr/local/bin/node": NodeProbeResult("v22.12.0", "/usr/local/bin/node"),
+        "/opt/backup/node": NodeProbeResult("v22.10.0", "/opt/backup/node"),
+    }
+    candidates = ["/opt/homebrew/bin/node", "/usr/local/bin/node", "/opt/backup/node"]
+
+    res1 = ensure_playwright_nodejs(
+        driver_dir="/venv/playwright/driver",
+        env=env,
+        fixed_candidates=candidates,
+        probe_fn=lambda p: versions.get(str(p)),
+        **fs.kwargs(),
+    )
+    assert res1 == NodeResolution(source="host_fallback", path="/opt/homebrew/bin/node", version="v22.14.0")
+
+    # 1. Previously managed binary becomes world-writable (untrusted) -> re-discovers next trusted binary
+    fs.add_file("/opt/homebrew/bin/node", mode=0o777, uid=501, gid=80)
+    res2 = ensure_playwright_nodejs(
+        driver_dir="/venv/playwright/driver",
+        env=env,
+        fixed_candidates=candidates,
+        probe_fn=lambda p: versions.get(str(p)),
+        **fs.kwargs(),
+    )
+    assert res2 == NodeResolution(source="host_fallback", path="/usr/local/bin/node", version="v22.12.0")
+    assert env[ENV_VAR_NAME] == "/usr/local/bin/node"
+
+    # 2. Previously managed binary drops below >= 22 floor -> clears and re-discovers compliant fallback
+    versions["/usr/local/bin/node"] = NodeProbeResult("v20.1.0", "/usr/local/bin/node")
+    res3 = ensure_playwright_nodejs(
+        driver_dir="/venv/playwright/driver",
+        env=env,
+        fixed_candidates=candidates,
+        probe_fn=lambda p: versions.get(str(p)),
+        **fs.kwargs(),
+    )
+    assert res3 == NodeResolution(source="host_fallback", path="/opt/backup/node", version="v22.10.0")
+    assert env[ENV_VAR_NAME] == "/opt/backup/node"
+
+    # 3. Previously managed binary execPath shifts to untrusted /tmp/evil/node -> clears and fails node_missing
+    versions["/opt/backup/node"] = NodeProbeResult("v22.10.0", "/tmp/evil/node")
+    with pytest.raises(NodeRuntimeError) as exc_missing:
+        ensure_playwright_nodejs(
+            driver_dir="/venv/playwright/driver",
+            env=env,
+            fixed_candidates=candidates,
+            probe_fn=lambda p: versions.get(str(p)),
+            **fs.kwargs(),
+        )
+    assert exc_missing.value.code == "node_missing"
+    assert ENV_VAR_NAME not in env
+    assert node_runtime._MANAGED_ENV_VALUE is None
+
+
 def test_ensure_node_missing_remedy_is_actionable():
     fs = FakePosixFS(euid=501)
     fs.add_file("/venv/playwright/driver/package/cli.js", mode=0o644, uid=501)
@@ -660,15 +954,30 @@ def test_ensure_thread_safety():
     env: dict[str, str] = {}
     results: list[NodeResolution] = []
     errors: list[BaseException] = []
+    counter_lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    barrier = threading.Barrier(8)
+
+    def serialized_probe(p: PurePath) -> NodeProbeResult:
+        nonlocal in_flight, max_in_flight
+        with counter_lock:
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+        time.sleep(0.01)
+        with counter_lock:
+            in_flight -= 1
+        return NodeProbeResult("v22.14.0", str(p))
 
     def worker():
         try:
+            barrier.wait(timeout=5)
             results.append(
                 ensure_playwright_nodejs(
                     driver_dir="/venv/playwright/driver",
                     env=env,
                     fixed_candidates=["/opt/homebrew/bin/node"],
-                    probe_fn=lambda p: NodeProbeResult("v22.14.0", str(p)),
+                    probe_fn=serialized_probe,
                     **fs.kwargs(),
                 )
             )
@@ -682,6 +991,7 @@ def test_ensure_thread_safety():
         t.join()
     assert not errors
     assert len(results) == 8
+    assert max_in_flight == 1
     assert all(r.source == "host_fallback" and r.path == "/opt/homebrew/bin/node" for r in results)
 
 
@@ -834,3 +1144,41 @@ def test_auth_prepare_translates_node_runtime_error(tmp_path, monkeypatch):
     assert exc_info.value.code == "node_override_invalid"
     assert exc_info.value.message == "Bad override."
     assert exc_info.value.remedy == "Unset PLAYWRIGHT_NODEJS_PATH."
+
+
+def test_async_call_sites_offload_node_probe_off_event_loop_thread(tmp_path, monkeypatch):
+    seen_threads: list[tuple[str, int]] = []
+    loop_thread_ids: dict[str, int] = {}
+
+    def record_thread(label: str):
+        def _probe(**kwargs):
+            assert kwargs.get("allow_path") is True
+            seen_threads.append((label, threading.get_ident()))
+            raise NodeRuntimeError("node_missing", "Missing.", "Install Node 22+.")
+
+        return _probe
+
+    async def run_all():
+        loop_id = threading.get_ident()
+
+        loop_thread_ids["diagnostics"] = loop_id
+        monkeypatch.setattr(node_runtime, "ensure_playwright_nodejs", record_thread("diagnostics"))
+        checks = await diagnostics.backend_checks("web")
+        assert checks[-1]["error"]["code"] == "node_missing"
+
+        loop_thread_ids["browser"] = loop_id
+        monkeypatch.setattr(node_runtime, "ensure_playwright_nodejs", record_thread("browser"))
+        target = SimpleNamespace(config={"kind": "url"}, revision=None, ownership={})
+        browser = Browser(target, tmp_path, {"width": 1280, "height": 720})
+        with pytest.raises(ShowrunError):
+            await browser.start("http://127.0.0.1:8080/")
+
+        loop_thread_ids["auth"] = loop_id
+        monkeypatch.setattr(node_runtime, "ensure_playwright_nodejs", record_thread("auth"))
+        with pytest.raises(ShowrunError):
+            await auth.prepare(tmp_path / "auth", "demo", "http://127.0.0.1:8080/", headless=True)
+
+    asyncio.run(run_all())
+    assert [label for label, _ in seen_threads] == ["diagnostics", "browser", "auth"]
+    for label, tid in seen_threads:
+        assert tid != loop_thread_ids[label], f"{label} ran ensure_playwright_nodejs on the event loop thread"

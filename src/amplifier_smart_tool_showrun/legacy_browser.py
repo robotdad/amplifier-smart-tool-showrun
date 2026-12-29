@@ -117,7 +117,7 @@ class Browser:
         self.stories = self.target.config["kind"] == "stories" or bool(self.target.revision)
         self.secrets.append(urlsplit(url).fragment)
         try:
-            ensure_playwright_nodejs(allow_path=True)
+            await asyncio.to_thread(ensure_playwright_nodejs, allow_path=True)
         except NodeRuntimeError as exc:
             raise ShowrunError(exc.code, exc.message, exc.remedy) from None
         from playwright.async_api import async_playwright

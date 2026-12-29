@@ -177,7 +177,7 @@ async def prepare(root, name, url, ready_text=None, timeout=300, replace=False, 
     require(0 < timeout <= 1800, 'Sign-in timeout must be 1-1800 seconds.')
     require(replace or not store.exists(name), f'A saved sign-in named {name!r} already exists.', 'auth_exists')
     try:
-        ensure_playwright_nodejs(allow_path=True)
+        await asyncio.to_thread(ensure_playwright_nodejs, allow_path=True)
     except NodeRuntimeError as exc:
         raise ShowrunError(exc.code, exc.message, exc.remedy) from None
     from playwright.async_api import async_playwright
